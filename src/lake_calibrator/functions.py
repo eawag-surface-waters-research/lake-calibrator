@@ -5,6 +5,26 @@ import subprocess
 import pandas as pd
 from datetime import datetime, timezone, timedelta
 
+SURFACE_MAX_DEPTH = 1.0      # surface RMSE: all observations between 0 and 1 m
+BOTTOM_FRACTION = 0.1        # bottom RMSE: observations in the bottom 10 % of the typical profile depth
+BOTTOM_MIN_THICKNESS = 0.5   # ... but at least the lowest 0.5 m
+
+
+def surface_bottom_masks(profile, depth):
+    """Boolean masks (surface, bottom) for observations given by their profile id (e.g. time) and depth (m, positive).
+
+    Surface: all observations between 0 and SURFACE_MAX_DEPTH m.
+    Bottom: all observations deeper than z_typ - max(BOTTOM_FRACTION * z_typ, BOTTOM_MIN_THICKNESS), where z_typ is the
+    typical maximum depth of the profiles (median over profiles of the deepest observation). The typical profile depth is
+    used instead of the maximum depth of the lake because many stations are not at the deepest point, and instead of the
+    single deepest observation because a few unusually deep profiles would otherwise define the bottom alone."""
+    depth = np.abs(np.asarray(depth, dtype=float))
+    profile_max = pd.Series(depth).groupby(np.asarray(profile)).max()
+    z_typ = float(profile_max.median()) if len(profile_max) else np.nan
+    surface = depth <= SURFACE_MAX_DEPTH
+    bottom = depth >= z_typ - max(BOTTOM_FRACTION * z_typ, BOTTOM_MIN_THICKNESS)
+    return surface, bottom
+
 
 def run_subprocess(command, debug=False, cwd=None):
     process = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd)

@@ -11,7 +11,7 @@ import pandas as pd
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
 
-from .functions import run_subprocess, read_observation_data, list_from_selection, datetime_from_days, days_since_year
+from .functions import run_subprocess, read_observation_data, list_from_selection, datetime_from_days, days_since_year, surface_bottom_masks
 from .simstrat import set_simstrat_outputs, simstrat_max_depth
 
 def pest_calibrate(args, log):
@@ -251,12 +251,16 @@ def pest_output_files(calibration_folder, objective_variables):
     df = pd.read_csv(os.path.join(calibration_folder, "pest.par"), skiprows=1, header=None, sep=r'\s+')
     dfe = pd.read_csv(os.path.join(calibration_folder, "pest.res"), sep=r'\s+')
     dfe["Residual2*Weight"] = dfe["Weight"] * dfe["Residual"] ** 2
+    dfe["time_id"] = dfe['Name'].str.split('_').str[-2].astype(int)
     dfe["depth_id"] = dfe['Name'].str.split('_').str[-1].astype(int)
-    dfb = dfe[dfe['depth_id'] == dfe['depth_id'].min()]
-    dfs = dfe[dfe['depth_id'] == dfe['depth_id'].max()]
     overall = (dfe['Residual2*Weight'].sum() / dfe["Weight"].sum()) ** 0.5
-    bottom = (dfb['Residual2*Weight'].sum() / dfb["Weight"].sum()) ** 0.5
-    surface = (dfs['Residual2*Weight'].sum() / dfs["Weight"].sum()) ** 0.5
+    # Observation names are <variable>_<time index>_<depth index>, depth index into z_out.dat sorted deepest first
+    z_out = np.sort(np.abs(np.loadtxt(os.path.join(calibration_folder, "inputs", "z_out.dat"), skiprows=1)))[::-1]
+    dft = dfe[dfe['Name'].str.startswith("t_")]
+    is_surface, is_bottom = surface_bottom_masks(dft["time_id"].to_numpy(), z_out[dft["depth_id"].to_numpy()])
+    dfs, dfb = dft[is_surface], dft[is_bottom]
+    surface = weighted_rms(dfs) if dfs["Weight"].sum() > 0 else None
+    bottom = weighted_rms(dfb) if dfb["Weight"].sum() > 0 else None
 
     out = {
         "parameters": dict(zip(df.iloc[:, 0], df.iloc[:, 1])),

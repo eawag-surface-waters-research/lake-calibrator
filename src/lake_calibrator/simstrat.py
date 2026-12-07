@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime
 from scipy.interpolate import interp1d
-from .functions import parse_observation_file, days_since_year
+from .functions import parse_observation_file, days_since_year, surface_bottom_masks
 
 
 def edit_par_file(folder, initial=False, parameter_names=[], parameter_values=[], end_date=False):
@@ -89,10 +89,11 @@ def simstrat_rms(objective_variables, objective_weights, observations, reference
         df["obj_weights"] = (objective_weights[i] * df["weight"])
         residuals = residuals + df['residuals'].sum()
         weights = weights + df['obj_weights'].sum()
-        df_surface = df[df['depth'] == df['depth'].min()]
+        is_surface, is_bottom = surface_bottom_masks(df['time'].to_numpy(), df['depth'].to_numpy())
+        df_surface = df[is_surface]
         surface_residuals = surface_residuals + df_surface['residuals'].sum()
         surface_weights = surface_weights + df_surface['obj_weights'].sum()
-        df_bottom = df[df['depth'] == df['depth'].max()]
+        df_bottom = df[is_bottom]
         bottom_residuals = bottom_residuals + df_bottom['residuals'].sum()
         bottom_weights = bottom_weights + df_bottom['obj_weights'].sum()
         dfd = df.groupby("depth").apply(
