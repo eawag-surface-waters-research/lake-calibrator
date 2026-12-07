@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime
 from scipy.interpolate import interp1d
-from .functions import parse_observation_file, days_since_year
+from .functions import parse_observation_file, days_since_year, surface_bottom_masks
 
 
 def edit_par_file(folder, initial=False, parameter_names=[], parameter_values=[], end_date=False):
@@ -68,6 +68,9 @@ def simstrat_rms(objective_variables, objective_weights, observations, reference
     surface_weights = 0
     bottom_residuals = 0
     bottom_weights = 0
+    bias_sum = 0
+    surface_bias_sum = 0
+    bottom_bias_sum = 0
     by_depth = {}
     for i, objective_variable in enumerate(objective_variables):
         if objective_variable == "temperature":
@@ -87,32 +90,44 @@ def simstrat_rms(objective_variables, objective_weights, observations, reference
 
         df["residuals"] = (objective_weights[i] * df["weight"] * (df["value_obs"] - df["value_sim"]) ** 2)
         df["obj_weights"] = (objective_weights[i] * df["weight"])
+        df["bias_terms"] = df["obj_weights"] * (df["value_sim"] - df["value_obs"])  # positive: model too warm
         residuals = residuals + df['residuals'].sum()
+        bias_sum = bias_sum + df['bias_terms'].sum()
         weights = weights + df['obj_weights'].sum()
-        df_surface = df[df['depth'] == df['depth'].min()]
+        is_surface, is_bottom = surface_bottom_masks(df['time'].to_numpy(), df['depth'].to_numpy())
+        df_surface = df[is_surface]
         surface_residuals = surface_residuals + df_surface['residuals'].sum()
         surface_weights = surface_weights + df_surface['obj_weights'].sum()
-        df_bottom = df[df['depth'] == df['depth'].max()]
+        surface_bias_sum = surface_bias_sum + df_surface['bias_terms'].sum()
+        df_bottom = df[is_bottom]
         bottom_residuals = bottom_residuals + df_bottom['residuals'].sum()
         bottom_weights = bottom_weights + df_bottom['obj_weights'].sum()
+        bottom_bias_sum = bottom_bias_sum + df_bottom['bias_terms'].sum()
         dfd = df.groupby("depth").apply(
             lambda g: pd.Series({
                 "rmse": (g['residuals'].sum() / g['obj_weights'].sum()) ** 0.5,
+                "bias": g['bias_terms'].sum() / g['obj_weights'].sum(),
                 "count": len(g)
             }),
             include_groups=False,
         ).reset_index()
-        dfd.columns = ["depth", "rmse", "count"]
+        dfd.columns = ["depth", "rmse", "bias", "count"]
         by_depth[objective_variable] = dfd.to_dict(orient='list')
 
     overall = (residuals / weights) ** 0.5
     surface = (surface_residuals / surface_weights) ** 0.5 if surface_weights > 0 else None
     bottom = (bottom_residuals / bottom_weights) ** 0.5 if bottom_weights > 0 else None
+    bias = bias_sum / weights
+    surface_bias = surface_bias_sum / surface_weights if surface_weights > 0 else None
+    bottom_bias = bottom_bias_sum / bottom_weights if bottom_weights > 0 else None
 
     return {
             "overall": overall,
             "surface": surface,
             "bottom": bottom,
+            "bias": bias,
+            "surface_bias": surface_bias,
+            "bottom_bias": bottom_bias,
             "by_depth": by_depth
         }
 

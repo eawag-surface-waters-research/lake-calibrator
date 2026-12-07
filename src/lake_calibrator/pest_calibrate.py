@@ -11,7 +11,7 @@ import pandas as pd
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
 
-from .functions import run_subprocess, read_observation_data, list_from_selection, datetime_from_days, days_since_year
+from .functions import run_subprocess, read_observation_data, list_from_selection, datetime_from_days, days_since_year, surface_bottom_masks
 from .simstrat import set_simstrat_outputs, simstrat_max_depth
 
 def pest_calibrate(args, log):
@@ -245,18 +245,30 @@ def weighted_rms(g):
     return np.sqrt(g["Residual2*Weight"].sum() / g["Weight"].sum())
 
 
+def weighted_bias(g):
+    """Weighted mean of model - observation (positive: model too warm); PEST's Residual is measured - modelled."""
+    return -(g["Weight"] * g["Residual"]).sum() / g["Weight"].sum()
+
+
 def pest_output_files(calibration_folder, objective_variables):
     if not os.path.exists(os.path.join(calibration_folder, "pest.par")):
         raise ValueError("PEST failed to complete, run in debug mode to see log for more details.")
     df = pd.read_csv(os.path.join(calibration_folder, "pest.par"), skiprows=1, header=None, sep=r'\s+')
     dfe = pd.read_csv(os.path.join(calibration_folder, "pest.res"), sep=r'\s+')
     dfe["Residual2*Weight"] = dfe["Weight"] * dfe["Residual"] ** 2
+    dfe["time_id"] = dfe['Name'].str.split('_').str[-2].astype(int)
     dfe["depth_id"] = dfe['Name'].str.split('_').str[-1].astype(int)
-    dfb = dfe[dfe['depth_id'] == dfe['depth_id'].min()]
-    dfs = dfe[dfe['depth_id'] == dfe['depth_id'].max()]
     overall = (dfe['Residual2*Weight'].sum() / dfe["Weight"].sum()) ** 0.5
-    bottom = (dfb['Residual2*Weight'].sum() / dfb["Weight"].sum()) ** 0.5
-    surface = (dfs['Residual2*Weight'].sum() / dfs["Weight"].sum()) ** 0.5
+    bias = weighted_bias(dfe)
+    # Observation names are <variable>_<time index>_<depth index>, depth index into z_out.dat sorted deepest first
+    z_out = np.sort(np.abs(np.loadtxt(os.path.join(calibration_folder, "inputs", "z_out.dat"), skiprows=1)))[::-1]
+    dft = dfe[dfe['Name'].str.startswith("t_")]
+    is_surface, is_bottom = surface_bottom_masks(dft["time_id"].to_numpy(), z_out[dft["depth_id"].to_numpy()])
+    dfs, dfb = dft[is_surface], dft[is_bottom]
+    surface = weighted_rms(dfs) if dfs["Weight"].sum() > 0 else None
+    bottom = weighted_rms(dfb) if dfb["Weight"].sum() > 0 else None
+    surface_bias = weighted_bias(dfs) if dfs["Weight"].sum() > 0 else None
+    bottom_bias = weighted_bias(dfb) if dfb["Weight"].sum() > 0 else None
 
     out = {
         "parameters": dict(zip(df.iloc[:, 0], df.iloc[:, 1])),
@@ -264,6 +276,9 @@ def pest_output_files(calibration_folder, objective_variables):
             "overall": overall,
             "surface": surface,
             "bottom": bottom,
+            "bias": bias,
+            "surface_bias": surface_bias,
+            "bottom_bias": bottom_bias,
             "by_depth": {}
         }
     }
@@ -274,6 +289,7 @@ def pest_output_files(calibration_folder, objective_variables):
                 dfd = dfe.groupby("depth_id").apply(
                     lambda g: pd.Series({
                         "rmse": weighted_rms(g),
+                        "bias": weighted_bias(g),
                         "count": len(g)
                     }),
                     include_groups=False,
@@ -284,8 +300,9 @@ def pest_output_files(calibration_folder, objective_variables):
                 depths_desc = np.sort(depths)[::-1]
                 dfd["depth"] = depths_desc[dfd["depth_id"].astype(int).to_numpy()]
                 dfd["rmse"] = dfd["rmse"].round(2)
+                dfd["bias"] = dfd["bias"].round(2)
                 dfd = dfd.sort_values("depth").reset_index(drop=True)
-                dfd = dfd[["depth", "rmse", "count"]]
+                dfd = dfd[["depth", "rmse", "bias", "count"]]
                 out["error"]["by_depth"]["temperature"] = dfd.to_dict(orient='list')
             except Exception as e:
                 print("Failed to extract RMSE error per depth for {}: {}".format(objective_variable, e))
