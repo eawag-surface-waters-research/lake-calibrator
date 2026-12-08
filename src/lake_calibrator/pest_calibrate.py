@@ -190,7 +190,7 @@ def write_pest_pst_file(calibration_folder, simulation_folder, parameters, simul
 
 REGULARIZATION_GROUP = "regulpref"
 REGULARIZATION_DEFAULTS = {"phimaccept_factor": 1.05, "wfinit": 1.0, "wfmin": 1.0e-10, "wfmax": 1.0e10, "wffac": 1.3,
-                           "wftol": 0.01, "iregadj": 1}
+                           "wftol": 0.01, "iregadj": 1, "regcontinue": True}
 
 
 def check_regularization(regularization, calibration_options):
@@ -211,7 +211,10 @@ def regularisation_lines(regularization, phimlim=None):
     lines = "{:.6e} {:.6e}".format(phimlim, regularization["phimaccept_factor"] * phimlim)
     if "fracphim" in regularization:
         lines += " {}".format(regularization["fracphim"])
-    lines += "\n{} {} {}\n".format(regularization["wfinit"], regularization["wfmin"], regularization["wfmax"])
+    lines += "\n{} {} {}".format(regularization["wfinit"], regularization["wfmin"], regularization["wfmax"])
+    # REGCONTINUE: without it PEST stops at once if the starting fit is already better than phimaccept, which is
+    # always the case after CMA-ES with phimlim_factor > 1 (no regularisation would happen).
+    lines += " continue\n" if regularization["regcontinue"] else "\n"
     lines += "{} {} {}\n".format(regularization["wffac"], regularization["wftol"], regularization["iregadj"])
     return lines
 

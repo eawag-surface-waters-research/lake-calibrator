@@ -111,7 +111,8 @@ options below are optional; without them `pest.pst` is unchanged.
   - `phimlim_factor`: target relative to the best objective function found by CMA-ES (needs `"cmaes"`), e.g. `1.1`
     = up to 10 % higher phi (about 5 % higher RMSE) than the best fit, in exchange for more plausible parameters.
   - optional: `phimaccept_factor` (1.05), `fracphim`, `wfinit` (1), `wfmin` (1e-10), `wfmax` (1e10), `wffac` (1.3),
-    `wftol` (0.01), `iregadj` (1), see the PEST manual.
+    `wftol` (0.01), `iregadj` (1), `regcontinue` (true: keep going when the starting fit is already below
+    `phimlim`, e.g. after CMA-ES; false stops PEST at once in that case), see the PEST manual.
   - Per parameter (optional): `"preferred"` (default: `initial`) and `"preferred_sd"` (default: a quarter of the range
     `max - min`, in log10 units for `"transform": "log"`). The weight of each equation is `1 / preferred_sd`, so
     parameters with a well-known value can be held closer to it.
