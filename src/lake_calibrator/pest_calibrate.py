@@ -127,17 +127,30 @@ def write_pest_pst_file(calibration_folder, simulation_folder, parameters, simul
         }
         par_file = "Calibration.par"
 
+    svd = calibration_options.get("svd")
+    regularization = calibration_options.get("regularization")
+    if regularization is not None:
+        regularization = check_regularization(regularization, calibration_options)
+    n_prior = len(parameters) if regularization is not None else 0
+    n_groups = len(calibration_options["objective_variables"]) + (1 if regularization is not None else 0)
+
     with open(os.path.join(calibration_folder, "pest.pst"), 'w') as file:
         file.write('pcf\n')
         file.write('* control data\n')
-        file.write('norestart estimation\n')
-        file.write('%d %d 1 0 %d\n' % (len(parameters), len(combined_observations), len(calibration_options["objective_variables"])))
+        file.write('norestart {}\n'.format("regularisation" if regularization is not None else "estimation"))
+        file.write('%d %d 1 %d %d\n' % (len(parameters), len(combined_observations), n_prior, n_groups))
         file.write('1 %d single nopoint 1 0 0\n' % len(calibration_options["objective_variables"]))
         file.write('5.0 2.0 0.3 0.01 10 run_abandon_fac=1.5\n')
         file.write('5.0 5.0 0.001\n')
         file.write('0.1\n')
         file.write('20 0.005 4 3 0.01 3\n')
         file.write('0 0 0\n')
+        if svd is not None:
+            # Truncated SVD: only parameter combinations that are informed by the observations are adjusted
+            file.write('* singular value decomposition\n')
+            file.write('1\n')
+            file.write('{} {}\n'.format(svd.get("maxsing", len(parameters)), svd.get("eigthresh", 5e-7)))
+            file.write('0\n')
         file.write('* parameter groups\n')
         file.write(' fit\trelative\t0.01\t0.00001\tswitch\t2.0\tparabolic\n')
         file.write('* parameter data\n')
@@ -155,6 +168,8 @@ def write_pest_pst_file(calibration_folder, simulation_folder, parameters, simul
         file.write('* observation groups\n')
         for objective_variable in calibration_options["objective_variables"]:
             file.write('{}\n'.format(objective_variable))
+        if regularization is not None:
+            file.write('{}\n'.format(REGULARIZATION_GROUP))
         file.write('* observation data\n')
         for index, row in combined_observations.iterrows():
             file.write('%-12s\t%12.4e\t%f\t%s\n' % (row["id"], row["value"], row["weight"], row["group"]))
@@ -167,6 +182,76 @@ def write_pest_pst_file(calibration_folder, simulation_folder, parameters, simul
                 raise ValueError("{} not defined in file dictionary.".format(objective_variable))
             file.write('{}.ins	{}\n'.format(objective_variable, file_dict[objective_variable]))
         file.write('* prior information\n')
+        if regularization is not None:
+            for i, parameter in enumerate(parameters):
+                file.write(preferred_value_equation(i, parameter) + '\n')
+            file.write('* regularisation\n')
+            file.write(regularisation_lines(regularization))
+
+REGULARIZATION_GROUP = "regulpref"
+REGULARIZATION_DEFAULTS = {"phimaccept_factor": 1.05, "wfinit": 1.0, "wfmin": 1.0e-10, "wfmax": 1.0e10, "wffac": 1.3,
+                           "wftol": 0.01, "iregadj": 1}
+
+
+def check_regularization(regularization, calibration_options):
+    regularization = dict(REGULARIZATION_DEFAULTS, **regularization)
+    if "phimlim" not in regularization and "phimlim_factor" not in regularization:
+        raise ValueError('"regularization" needs "phimlim" (target measurement objective function) or "phimlim_factor" '
+                         '(target relative to the best objective function found by CMA-ES).')
+    if "phimlim" not in regularization and "cmaes" not in calibration_options:
+        raise ValueError('"phimlim_factor" in "regularization" needs the CMA-ES phase ("cmaes" in calibration_options); '
+                         'without CMA-ES give "phimlim".')
+    return regularization
+
+
+def regularisation_lines(regularization, phimlim=None):
+    """* regularisation section. Before the CMA-ES phase phimlim may still be unknown (phimlim_factor): placeholder 1."""
+    if phimlim is None:
+        phimlim = regularization.get("phimlim", 1.0)
+    lines = "{:.6e} {:.6e}".format(phimlim, regularization["phimaccept_factor"] * phimlim)
+    if "fracphim" in regularization:
+        lines += " {}".format(regularization["fracphim"])
+    lines += "\n{} {} {}\n".format(regularization["wfinit"], regularization["wfmin"], regularization["wfmax"])
+    lines += "{} {} {}\n".format(regularization["wffac"], regularization["wftol"], regularization["iregadj"])
+    return lines
+
+
+def preferred_value_equation(i, parameter):
+    """Tikhonov preferred-value equation: parameter = preferred value (default: initial value), weight 1 / standard
+    deviation (default: a quarter of the parameter range, in log10 space for log-transformed parameters). PEST adjusts
+    the overall weight of the regularisation group so that the measurement objective function reaches phimlim."""
+    preferred = parameter.get("preferred", parameter["initial"])
+    if parameter.get("transform", "none") == "log":
+        sd = parameter.get("preferred_sd", (np.log10(parameter["max"]) - np.log10(parameter["min"])) / 4)
+        return 'pi{}\t1.0 * log({}) = {:.8e}\t{:.8e}\t{}'.format(i + 1, parameter["name"], np.log10(preferred), 1 / sd,
+                                                                   REGULARIZATION_GROUP)
+    sd = parameter.get("preferred_sd", (parameter["max"] - parameter["min"]) / 4)
+    return 'pi{}\t1.0 * {} = {:.8e}\t{:.8e}\t{}'.format(i + 1, parameter["name"], preferred, 1 / sd, REGULARIZATION_GROUP)
+
+
+def estimation_pst(lines):
+    """Copy of pest.pst lines in estimation mode without SVD, prior information and regularisation (for CMA-ES)."""
+    out, skip = [], False
+    for line in lines:
+        if line.startswith("*"):
+            skip = line.strip() in ("* singular value decomposition", "* regularisation")
+            if not skip:
+                out.append(line)
+            continue
+        if skip or (out and out[-1] == "* prior information"):
+            continue
+        out.append(line)
+    i = out.index("* control data")
+    out[i + 1] = out[i + 1].replace("regularisation", "estimation")
+    c = out[i + 2].split()
+    if len(c) >= 5 and int(c[3]) > 0:
+        c[3] = "0"
+        c[4] = str(int(c[4]) - 1)
+        out[i + 2] = " ".join(c)
+    j = out.index("* observation groups") + 1
+    out = [line for k, line in enumerate(out) if not (k >= j and line.strip() == REGULARIZATION_GROUP)]
+    return out
+
 
 def write_pest_tpl_file(calibration_folder, simulation_folder, parameters, simulation):
     if simulation == "simstrat":
@@ -265,6 +350,7 @@ def pest_output_files(calibration_folder, objective_variables):
         raise ValueError("PEST failed to complete, run in debug mode to see log for more details.")
     df = pd.read_csv(os.path.join(calibration_folder, "pest.par"), skiprows=1, header=None, sep=r'\s+')
     dfe = pd.read_csv(os.path.join(calibration_folder, "pest.res"), sep=r'\s+')
+    dfe = dfe[~dfe["Group"].astype(str).str.lower().str.startswith("regul")].copy()  # prior information equations
     dfe["Residual2*Weight"] = dfe["Weight"] * dfe["Residual"] ** 2
     dfe["depth_id"] = dfe['Name'].str.split('_').str[-1].astype(int)
     dfb = dfe[dfe['depth_id'] == dfe['depth_id'].min()]
@@ -367,6 +453,15 @@ def cmaes_phase(args, log):
     keep = os.path.join(calibration_folder, "cmaes")
     if os.path.exists(keep):
         shutil.rmtree(keep)
+    # CMAES_HP only runs in estimation mode: with regularisation it gets a copy of pest.pst without the regularisation
+    # (it searches the best fit), the full pest.pst is restored for PEST afterwards
+    pst = os.path.join(calibration_folder, "pest.pst")
+    with open(pst) as file:
+        full_pst = file.read()
+    regularized = "regularisation" in full_pst.split("\n")[2]
+    if regularized:
+        with open(pst, "w") as file:
+            file.write("\n".join(estimation_pst(full_pst.split("\n"))))
     if local:
         pest_local(calibration_options, calibration_folder, args["execute"], master=options["executable"], port=port,
                    master_input=answers)
@@ -381,6 +476,10 @@ def cmaes_phase(args, log):
     for file in os.listdir(calibration_folder):
         if file.startswith("pest.") and not file.endswith((".pst", ".tpl", ".ins")):
             shutil.move(os.path.join(calibration_folder, file), os.path.join(keep, file))
+    if regularized:
+        shutil.copy(pst, os.path.join(keep, "pest.pst"))
+        with open(pst, "w") as file:
+            file.write(full_pst)
     if not os.path.exists(os.path.join(keep, "pest.par")):
         raise ValueError("CMA-ES failed to complete, see cmaes/pest.rec in the calibration folder.")
     best = {}
@@ -389,7 +488,6 @@ def cmaes_phase(args, log):
             cols = line.split()
             if len(cols) >= 2:
                 best[cols[0]] = float(cols[1])
-    pst = os.path.join(calibration_folder, "pest.pst")
     with open(pst) as file:
         lines = file.read().split("\n")
     i = lines.index("* parameter data") + 1
@@ -400,9 +498,28 @@ def cmaes_phase(args, log):
             cols[3] = repr(min(max(best[name], float(cols[4])), float(cols[5])))
         lines[i] = "\t".join(cols)
         i += 1
+    regularization = calibration_options.get("regularization")
+    if regularized and regularization is not None and "phimlim" not in regularization:
+        # Target of the regularisation: phimlim_factor x best objective function of CMA-ES
+        best_phi = cmaes_best_phi(os.path.join(keep, "pest.rec"))
+        phimlim = regularization["phimlim_factor"] * best_phi
+        i = lines.index("* regularisation")
+        lines[i + 1:i + 4] = regularisation_lines(check_regularization(regularization, calibration_options), phimlim).rstrip("\n").split("\n")
+        log.info("Regularisation target phimlim = {:.4g} ({} x best CMA-ES phi {:.4g})".format(
+            phimlim, regularization["phimlim_factor"], best_phi), indent=1)
     with open(pst, "w") as file:
         file.write("\n".join(lines))
     log.info("CMA-ES best parameters: " + ", ".join("{}={:.4g}".format(k, v) for k, v in best.items()), indent=1)
+
+
+def cmaes_best_phi(record_file):
+    import re
+    with open(record_file) as file:
+        text = file.read()
+    values = [float(v) for v in re.findall(r"(?:Lowest objective function so far|Lowest\s+phi this iteration)\s*=\s*(\S+)", text)]
+    if not values:
+        raise ValueError("No objective function found in the CMA-ES record {}".format(record_file))
+    return min(values)
 
 
 def pest_local(calibration_options, calibration_folder, execute, master=None, port=None, master_input=None):

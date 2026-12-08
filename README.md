@@ -95,6 +95,44 @@ folder (without docker they are passed on stdin). With docker, the image is star
 `-m cmaes` (`... -f pest -a <agents> -p <port + 1> -m cmaes`) and must then start
 `cmaes_hp pest /H :<port> < /pest/calibrate/cmaes.in` as master instead of `pest_hp` (agents as for PEST).
 
+### Regularisation (PEST, optional)
+
+With many parameters (e.g. a coupled biogeochemical model), several parameters or parameter combinations are often not
+informed by the observations. Without regularisation PEST then moves them to arbitrary values or to their bounds. Both
+options below are optional; without them `pest.pst` is unchanged.
+
+- `"svd"` in `calibration_options`: truncated singular value decomposition. In each PEST iteration only parameter
+  combinations that are informed by the observations are adjusted. No additional model runs.
+  `{"maxsing": <number of parameters>, "eigthresh": 5e-7}` (defaults; `{}` uses them).
+- `"regularization"` in `calibration_options`: Tikhonov preferred-value regularisation (PEST regularisation mode). Each
+  parameter gets a prior information equation "parameter = preferred value". PEST searches the parameter set closest
+  to the preferred values whose measurement objective function does not exceed the target `phimlim`.
+  - `phimlim`: target measurement objective function (sum of squared weighted residuals), or
+  - `phimlim_factor`: target relative to the best objective function found by CMA-ES (needs `"cmaes"`), e.g. `1.1`
+    = up to 10 % higher phi (about 5 % higher RMSE) than the best fit, in exchange for more plausible parameters.
+  - optional: `phimaccept_factor` (1.05), `fracphim`, `wfinit` (1), `wfmin` (1e-10), `wfmax` (1e10), `wffac` (1.3),
+    `wftol` (0.01), `iregadj` (1), see the PEST manual.
+  - Per parameter (optional): `"preferred"` (default: `initial`) and `"preferred_sd"` (default: a quarter of the range
+    `max - min`, in log10 units for `"transform": "log"`). The weight of each equation is `1 / preferred_sd`, so
+    parameters with a well-known value can be held closer to it.
+
+  CMA-ES (if used) searches the best fit without regularisation; PEST then starts from that point and pulls the
+  parameters back towards the preferred values as far as `phimlim` allows. The RMSE in the results only contains the
+  observations, not the prior information equations.
+
+```json
+"parameters": [
+    {"name": "a_seiche", "initial": 0.001, "min": 1e-5, "max": 0.1, "transform": "log"},
+    {"name": "kc_det", "initial": 0.0036, "min": 0.002, "max": 0.01, "preferred_sd": 0.001}
+],
+"calibration_options": {
+    ...
+    "cmaes": {"executable": "/path/cmaes_hp"},
+    "svd": {},
+    "regularization": {"phimlim_factor": 1.1}
+}
+```
+
 ### Observations
 
 Observation files should be csv files with the following structure:
