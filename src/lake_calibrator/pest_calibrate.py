@@ -14,6 +14,21 @@ from dateutil.relativedelta import relativedelta
 from .functions import run_subprocess, read_observation_data, list_from_selection, datetime_from_days, days_since_year
 from .simstrat import set_simstrat_outputs, simstrat_max_depth
 
+# Model output files read by PEST (per simulation and objective variable). They are deleted before each model run, so
+# that a failed run is detected by PEST instead of silently reading the output of the agent's previous run.
+OUTPUT_FILES = {
+    "simstrat": {
+        "temperature": "Results/T_out.dat"
+    }
+}
+DERIVATIVE_METHODS = ("switch", "switch_5", "always_2", "always_3", "always_5")
+
+
+def model_output_files(simulation, objective_variables):
+    files = OUTPUT_FILES.get(simulation, {})
+    return [files[v] for v in objective_variables if v in files]
+
+
 def pest_calibrate(args, log):
     log.info("Calibrating {} with PEST".format(args["simulation"]))
     if "docker_host_calibration_folder" not in args:
@@ -26,7 +41,8 @@ def pest_calibrate(args, log):
     if "Calibration.par" not in args["execute"]:
         raise ValueError('Execute command in argument file should contain "Calibration.par" NOT the name of your par file.')
     if "docker" in args["calibration_options"] and not args["calibration_options"]["docker"]:
-        pest_local(args["calibration_options"], args["calibration_folder"], args["execute"])
+        pest_local(args["calibration_options"], args["calibration_folder"], args["execute"],
+                   model_output_files(args["simulation"], args["calibration_options"]["objective_variables"]))
     else:
         cmd = ("docker run -v /var/run/docker.sock:/var/run/docker.sock -v {}:/pest/calibrate --rm "
                "eawag/pest_hp:18.0.0 -f pest -a {} -p {}".format(args["docker_host_calibration_folder"],
@@ -64,7 +80,8 @@ def pest_input_files(args, log):
     times, depths, observations = read_observation_data(args["calibration_options"], args["observations"], start_date, end_date, max_depth)
 
     log.info("Creating PEST run file", indent=1)
-    run_file = write_pest_run_file(args["calibration_folder"], args["docker_host_calibration_folder"], args["execute"], args["calibration_options"])
+    run_file = write_pest_run_file(args["calibration_folder"], args["docker_host_calibration_folder"], args["execute"],
+                                   args["calibration_options"], model_output_files(args["simulation"], args["calibration_options"]["objective_variables"]))
 
     if args["simulation"] == "simstrat":
         if times[-1] + relativedelta(days=1) < end_date:
@@ -95,7 +112,7 @@ def copy_model_inputs(output_folder, simulation_folder):
         elif item != "Results":
             shutil.copytree(file, os.path.join(output_folder, item))
 
-def write_pest_run_file(calibration_folder, docker_host_calibration_folder, execute, calibration_options):
+def write_pest_run_file(calibration_folder, docker_host_calibration_folder, execute, calibration_options, output_files=()):
     if "docker" in calibration_options and not calibration_options["docker"]:
         if platform.system() != 'Linux':
             return "run.bat"
@@ -104,7 +121,12 @@ def write_pest_run_file(calibration_folder, docker_host_calibration_folder, exec
             file.write('#!/bin/bash\n')
             file.write('dir="$(dirname "$(realpath "$0")")"\n')
             file.write('folder=$(basename "$(dirname "$(realpath "$0")")")\n')
-            file.write('cp -r "/pest/calibrate/inputs"/* "$dir"/\n')
+            # Copy the model inputs only before the first run of an agent (they do not change between runs)
+            file.write('if [ ! -f "$dir/.inputs_copied" ]; then\n')
+            file.write('  cp -r "/pest/calibrate/inputs"/* "$dir"/ && touch "$dir/.inputs_copied"\n')
+            file.write('fi\n')
+            for output_file in output_files:
+                file.write('rm -f "$dir/{}"\n'.format(output_file))
             file.write(execute.format(calibration_folder=docker_host_calibration_folder + "/$folder") + "\n")
             file.write('echo "Run Complete"')
         os.chmod(os.path.join(calibration_folder, "run.sh"), 0o755)
@@ -112,10 +134,12 @@ def write_pest_run_file(calibration_folder, docker_host_calibration_folder, exec
 
 def write_pest_pst_file(calibration_folder, simulation_folder, parameters, simulation, calibration_options, combined_observations, run_file):
     if simulation == "simstrat":
-        file_dict = {
-            "temperature": "Results/T_out.dat"
-        }
+        file_dict = OUTPUT_FILES["simstrat"]
         par_file = "Calibration.par"
+    derivative_increment = calibration_options.get("derivative_increment", 0.01)
+    derivative_method = calibration_options.get("derivative_method", "switch")
+    if derivative_method not in DERIVATIVE_METHODS:
+        raise ValueError('derivative_method must be one of {}, not "{}".'.format(", ".join(DERIVATIVE_METHODS), derivative_method))
 
     with open(os.path.join(calibration_folder, "pest.pst"), 'w') as file:
         file.write('pcf\n')
@@ -129,7 +153,7 @@ def write_pest_pst_file(calibration_folder, simulation_folder, parameters, simul
         file.write('20 0.005 4 3 0.01 3\n')
         file.write('0 0 0\n')
         file.write('* parameter groups\n')
-        file.write(' fit\trelative\t0.01\t0.00001\tswitch\t2.0\tparabolic\n')
+        file.write(' fit\trelative\t{}\t0.00001\t{}\t2.0\tparabolic\n'.format(derivative_increment, derivative_method))
         file.write('* parameter data\n')
         for parameter in parameters:
             adjust = "factor"
@@ -312,7 +336,7 @@ def pest_local_cleanup():
     else:
         os.system('taskkill /F /IM pest_hp.exe /T 2>nul')
 
-def pest_local(calibration_options, calibration_folder, execute):
+def pest_local(calibration_options, calibration_folder, execute, output_files=()):
     if "local_compilation_pest" not in calibration_options:
         raise ValueError("local_compilation_pest must be defined in calibration_options to run PEST without docker")
     if "local_compilation_agent" not in calibration_options:
@@ -333,16 +357,20 @@ def pest_local(calibration_options, calibration_folder, execute):
                     shutil.copy(os.path.join(calibration_folder, file), agent_dir)
                 except FileNotFoundError:
                     continue
+        # The model inputs do not change between runs: copy them once per agent instead of before every run
+        shutil.copytree(os.path.join(calibration_folder, "inputs"), agent_dir, dirs_exist_ok=True)
+        outputs = [os.path.join(agent_dir, *f.split("/")) for f in output_files]
         if platform.system() == 'Linux':
             with open(os.path.join(agent_dir, "run.sh"), 'w') as file:
                 file.write('#!/bin/bash\n')
-                file.write('cp -r "{}"/* "{}"/\n'.format(os.path.join(calibration_folder, "inputs"), agent_dir))
+                for output in outputs:
+                    file.write('rm -f "{}"\n'.format(output))
                 file.write(execute.format(calibration_folder=agent_dir))
             os.chmod(os.path.join(agent_dir, "run.sh"), 0o755)
         else:
             with open(os.path.join(agent_dir, "run.bat"), 'w') as file:
-                file.write(
-                    'xcopy "{}" "{}" /E /I /Y\n'.format(os.path.join(calibration_folder, "inputs", "*"), agent_dir))
+                for output in outputs:
+                    file.write('if exist "{0}" del /Q "{0}"\n'.format(output))
                 file.write(execute.format(calibration_folder=agent_dir))
         cmd = [calibration_options["local_compilation_agent"], "pest.pst", "/h", "{}:{}".format(ip_address, calibration_options["port"])]
         p = subprocess.Popen(cmd, cwd=agent_dir)
