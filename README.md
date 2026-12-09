@@ -58,6 +58,19 @@ Example argument dictionary's can be seen in the `args` folder.
 | calibration_framework | Calibration framework name                                                                         | ```scipy```                                                                                                                                                                 |
 | calibration_options   | Parameters for the calibration                                                                     | See example argument files                                                                                                                                                  |
 
+### PEST options
+
+Optional keys in `calibration_options` for PEST (`"calibration_framework": "PEST"`):
+
+| Key                    | Default    | Description                                                                                                                                                                                   |
+|------------------------|------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| derivative_increment   | `0.01`     | Relative parameter increment for the finite-difference derivatives. Larger values (e.g. `0.05`) give more robust derivatives when the model output is not smooth in the parameters.         |
+| derivative_method      | `"switch"` | `switch`: forward differences, central differences once the objective function improves slowly; `always_3`: always central (3-point) differences (2 model runs per parameter); also `always_2`, `switch_5`, `always_5`. |
+
+The model input files are copied once into each agent folder. Before each model run the output files read by PEST
+are deleted, so that a failed model run is detected as a failure instead of PEST reading the output of the agent's
+previous run.
+
 ### Observations
 
 Observation files should be csv files with the following structure:
