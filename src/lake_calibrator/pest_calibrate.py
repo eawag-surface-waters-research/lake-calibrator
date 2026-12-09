@@ -25,20 +25,30 @@ def pest_calibrate(args, log):
     log.info("Running PEST")
     if "Calibration.par" not in args["execute"]:
         raise ValueError('Execute command in argument file should contain "Calibration.par" NOT the name of your par file.')
+    if "cmaes" in args["calibration_options"]:
+        cmaes_phase(args, log)
     if "docker" in args["calibration_options"] and not args["calibration_options"]["docker"]:
         pest_local(args["calibration_options"], args["calibration_folder"], args["execute"])
     else:
-        cmd = ("docker run -v /var/run/docker.sock:/var/run/docker.sock -v {}:/pest/calibrate --rm "
-               "eawag/pest_hp:18.0.0 -f pest -a {} -p {}".format(args["docker_host_calibration_folder"],
-                                                                     args["calibration_options"]["agents"],
-                                                                     args["calibration_options"]["port"]))
-        log.info(cmd, indent=1)
-        debug = "debug" in args["calibration_options"] and args["calibration_options"]["debug"]
-        run_subprocess(cmd, debug=debug)
+        pest_docker(args, log)
     log.info("PEST completed, reading output files.")
     result = pest_output_files(args["calibration_folder"], args["calibration_options"]["objective_variables"])
     result["observations"] = observations
     return result
+
+def pest_docker(args, log, cmaes_port=None):
+    """Run PEST (or with cmaes_port: CMA-ES, reading its settings from cmaes.in) in the PEST docker image."""
+    options = args["calibration_options"]
+    image = options.get("docker_image", DOCKER_IMAGE)
+    cmd = ("docker run -v /var/run/docker.sock:/var/run/docker.sock -v {}:/pest/calibrate --rm "
+           "{} -f pest -a {} -p {}".format(args["docker_host_calibration_folder"], image, options["agents"],
+                                           options["port"] if cmaes_port is None else cmaes_port))
+    if cmaes_port is not None:
+        cmd += " -m cmaes"
+    log.info(cmd, indent=1)
+    debug = "debug" in options and options["debug"]
+    run_subprocess(cmd, debug=debug)
+
 
 def pest_input_files(args, log):
     log.info("Copying model input files", indent=1)
@@ -135,8 +145,13 @@ def write_pest_pst_file(calibration_folder, simulation_folder, parameters, simul
             adjust = "factor"
             if "adjust" in parameter:
                 adjust = parameter["adjust"]
+            transform = parameter.get("transform", "none")
+            if transform not in ("none", "log"):
+                raise ValueError('Parameter "transform" must be "none" or "log", not "{}".'.format(transform))
+            if transform == "log":
+                adjust = "factor"  # PEST: log-transformed parameters must be factor-limited
             file.write('%6s\t%s\t%s\t%10.4e\t%10.4e\t%10.4e\t%4s\t1.0\t0.0\t1\n' % (
-            parameter["name"], "none", adjust, parameter["initial"], parameter["min"], parameter["max"], "fit"))
+            parameter["name"], transform, adjust, parameter["initial"], parameter["min"], parameter["max"], "fit"))
         file.write('* observation groups\n')
         for objective_variable in calibration_options["objective_variables"]:
             file.write('{}\n'.format(objective_variable))
@@ -303,7 +318,7 @@ def pest_local_cleanup():
         for process in process_list:
             try:
                 process_id, process_name = process.split(None, 1)
-                if "pest_hp" in process_name or "agent_hp" in process_name:
+                if "pest_hp" in process_name or "agent_hp" in process_name or "cmaes_hp" in process_name:
                     os.kill(int(process_id), 9)
                     print(f"Killed {process_name} process with PID {process_id}")
                     time.sleep(1)
@@ -311,8 +326,88 @@ def pest_local_cleanup():
                 continue
     else:
         os.system('taskkill /F /IM pest_hp.exe /T 2>nul')
+        os.system('taskkill /F /IM cmaes_hp.exe /T 2>nul')
 
-def pest_local(calibration_options, calibration_folder, execute):
+DOCKER_IMAGE = "eawag/pest_hp:18.0.0"
+CMAES_DEFAULTS = {"population": 12, "max_generations": 30, "stop_relative": 0.005, "stop_generations": 3, "seed": 1}
+
+
+def cmaes_phase(args, log):
+    """Global search with CMA-ES (CMAES_HP of the PEST suite) before PEST.
+
+    CMAES_HP runs on the same pest.pst and agents as PEST. It stops when the best objective function improved by less
+    than stop_relative over stop_generations generations (or after max_generations). The initial values in pest.pst are
+    then replaced by the best parameters found, so that PEST refines them locally. The CMA-ES output files are moved to
+    the cmaes/ subfolder of the calibration folder.
+
+    CMAES_HP asks its settings interactively; they are written to cmaes.in in the calibration folder and passed on
+    stdin. Docker: the image is started with the additional option "-m cmaes" and must then run
+    cmaes_hp <case> /H :<port> < /pest/calibrate/cmaes.in as master (agents as for PEST)."""
+    calibration_options = args["calibration_options"]
+    calibration_folder = os.path.abspath(args["calibration_folder"])
+    local = "docker" in calibration_options and not calibration_options["docker"]
+    options = dict(CMAES_DEFAULTS, **calibration_options["cmaes"])
+    if local and "executable" not in options:
+        raise ValueError('"cmaes" in calibration_options needs "executable" (path of cmaes_hp) with "docker": false.')
+    # Own port: after CMAES_HP has finished, its port can still be in TIME_WAIT and PEST_HP could not bind it
+    port = options.get("port", calibration_options["port"] + 1)
+    # Answers in the order CMAES_HP asks: population size, number of parents (default), recombination weights
+    # (default), random seed, covariance matrix file (no), SVD hybridisation (no), forgive model run failures (yes),
+    # termination: relative objective function improvement / number of generations, relative parameter change /
+    # number of generations, relative objective function spread / number of generations, maximum number of
+    # generations, run the initial parameters (yes)
+    answers = [options["population"], "", "", options["seed"], "n", "n", "y",
+               options["stop_relative"], options["stop_generations"], 0.001, 3, 0.001, 3,
+               options["max_generations"], "y"]
+    answers = "\n".join(str(a) for a in answers) + "\n"
+    with open(os.path.join(calibration_folder, "cmaes.in"), "w") as file:
+        file.write(answers)
+    log.info("Running CMA-ES (population {}, at most {} generations, port {})".format(
+        options["population"], options["max_generations"], port))
+    keep = os.path.join(calibration_folder, "cmaes")
+    if os.path.exists(keep):
+        shutil.rmtree(keep)
+    if local:
+        pest_local(calibration_options, calibration_folder, args["execute"], master=options["executable"], port=port,
+                   master_input=answers)
+    else:
+        try:
+            pest_docker(args, log, cmaes_port=port)
+        except RuntimeError as e:
+            raise RuntimeError("CMA-ES in docker failed. The PEST image ({}) must support the option -m cmaes "
+                               "(cmaes_hp as master, settings from cmaes.in).\n{}".format(
+                                   calibration_options.get("docker_image", DOCKER_IMAGE), e))
+    os.makedirs(keep)
+    for file in os.listdir(calibration_folder):
+        if file.startswith("pest.") and not file.endswith((".pst", ".tpl", ".ins")):
+            shutil.move(os.path.join(calibration_folder, file), os.path.join(keep, file))
+    if not os.path.exists(os.path.join(keep, "pest.par")):
+        raise ValueError("CMA-ES failed to complete, see cmaes/pest.rec in the calibration folder.")
+    best = {}
+    with open(os.path.join(keep, "pest.par")) as file:
+        for line in file.read().splitlines()[1:]:
+            cols = line.split()
+            if len(cols) >= 2:
+                best[cols[0]] = float(cols[1])
+    pst = os.path.join(calibration_folder, "pest.pst")
+    with open(pst) as file:
+        lines = file.read().split("\n")
+    i = lines.index("* parameter data") + 1
+    while not lines[i].startswith("*"):
+        cols = lines[i].split("\t")
+        name = cols[0].strip()
+        if name in best and cols[1] != "fixed":
+            cols[3] = repr(min(max(best[name], float(cols[4])), float(cols[5])))
+        lines[i] = "\t".join(cols)
+        i += 1
+    with open(pst, "w") as file:
+        file.write("\n".join(lines))
+    log.info("CMA-ES best parameters: " + ", ".join("{}={:.4g}".format(k, v) for k, v in best.items()), indent=1)
+
+
+def pest_local(calibration_options, calibration_folder, execute, master=None, port=None, master_input=None):
+    """Run a PEST master (default local_compilation_pest) and the agents locally. master/port/master_input: other
+    master executable (e.g. cmaes_hp), port and the answers it expects on stdin."""
     if "local_compilation_pest" not in calibration_options:
         raise ValueError("local_compilation_pest must be defined in calibration_options to run PEST without docker")
     if "local_compilation_agent" not in calibration_options:
@@ -321,8 +416,17 @@ def pest_local(calibration_options, calibration_folder, execute):
     proc = []
     ip_address = socket.gethostbyname(socket.gethostname())
     calibration_folder = os.path.abspath(calibration_folder)
-    cmd = [calibration_options["local_compilation_pest"], "pest.pst", "/h", ":{}".format(calibration_options["port"])]
-    p = subprocess.Popen(cmd, cwd=calibration_folder)
+    if master is None:
+        master = calibration_options["local_compilation_pest"]
+    if port is None:
+        port = calibration_options["port"]
+    cmd = [master, "pest.pst", "/h", ":{}".format(port)]
+    if master_input is None:
+        p = subprocess.Popen(cmd, cwd=calibration_folder)
+    else:
+        p = subprocess.Popen(cmd, cwd=calibration_folder, stdin=subprocess.PIPE, text=True)
+        p.stdin.write(master_input)
+        p.stdin.close()
     proc.append(p)
     for i in range(calibration_options["agents"]):
         agent_dir = os.path.join(calibration_folder, f"agent{i}")
@@ -344,7 +448,7 @@ def pest_local(calibration_options, calibration_folder, execute):
                 file.write(
                     'xcopy "{}" "{}" /E /I /Y\n'.format(os.path.join(calibration_folder, "inputs", "*"), agent_dir))
                 file.write(execute.format(calibration_folder=agent_dir))
-        cmd = [calibration_options["local_compilation_agent"], "pest.pst", "/h", "{}:{}".format(ip_address, calibration_options["port"])]
+        cmd = [calibration_options["local_compilation_agent"], "pest.pst", "/h", "{}:{}".format(ip_address, port)]
         p = subprocess.Popen(cmd, cwd=agent_dir)
         proc.append(p)
     for p in proc:

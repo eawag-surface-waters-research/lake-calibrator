@@ -58,6 +58,43 @@ Example argument dictionary's can be seen in the `args` folder.
 | calibration_framework | Calibration framework name                                                                         | ```scipy```                                                                                                                                                                 |
 | calibration_options   | Parameters for the calibration                                                                     | See example argument files                                                                                                                                                  |
 
+### PEST options
+
+Optional keys for PEST (`"calibration_framework": "PEST"`):
+
+- Per parameter `"transform": "log"` (default `"none"`): PEST and CMA-ES work on the logarithm of the parameter. Useful for
+  parameters whose range covers several orders of magnitude (e.g. `a_seiche` 1e-5 to 0.5). Log-transformed parameters
+  are always factor-limited.
+- `"cmaes"` in `calibration_options`: a global search with CMA-ES (Covariance Matrix
+  Adaptation Evolution Strategy, `cmaes_hp` of the PEST suite) before PEST. CMA-ES samples a population of parameter
+  sets per generation from a multivariate normal distribution, ranks them by the objective function and moves the
+  distribution (mean, covariance and step size) towards the best sets. It stops when the best objective function
+  improved by less than `stop_relative` over `stop_generations` generations, or after `max_generations`. PEST then
+  starts from the best parameters found and refines them locally. The CMA-ES output files are kept in `cmaes/` in the
+  calibration folder. CMA-ES and PEST use the same agents. Without docker, `local_compilation_agent` must be
+  compatible with `cmaes_hp` (same PEST version; `pest_hp` of the same version also works as agent).
+- `"docker_image"` in `calibration_options` (default `eawag/pest_hp:18.0.0`): PEST image used with docker.
+
+```json
+"calibration_options": {
+    ...
+    "docker": false,
+    "local_compilation_pest": "/path/pest_hp",
+    "local_compilation_agent": "/path/pest_hp",
+    "cmaes": {"executable": "/path/cmaes_hp", "population": 12, "max_generations": 30,
+              "stop_relative": 0.005, "stop_generations": 3, "seed": 1}
+}
+```
+
+The values shown are the defaults; `executable` (path of `cmaes_hp`) is only needed without docker. The CMA-ES phase
+uses the port `port + 1` (key `port` in `cmaes` to change it). The population should be a multiple of the number of
+agents.
+
+`cmaes_hp` asks its settings interactively. The lake-calibrator writes the answers to `cmaes.in` in the calibration
+folder (without docker they are passed on stdin). With docker, the image is started with the additional option
+`-m cmaes` (`... -f pest -a <agents> -p <port + 1> -m cmaes`) and must then start
+`cmaes_hp pest /H :<port> < /pest/calibrate/cmaes.in` as master instead of `pest_hp` (agents as for PEST).
+
 ### Observations
 
 Observation files should be csv files with the following structure:
